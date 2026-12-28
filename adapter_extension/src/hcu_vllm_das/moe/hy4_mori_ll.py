@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from inspect import signature
 
 import torch
 from vllm.distributed.parallel_state import get_ep_group
@@ -13,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
 )
 
+from ..environment import _flag
 from ..quantization.hy4_ct_policy import is_hy4
 from .ct_w4a8_prepare import _check_quant
 
@@ -22,12 +24,24 @@ logger = init_logger("vllm." + __name__)
 class _MoriSession:
     """One CCO arena per EP group, shared by sequential layers and graph replays."""
 
-    def __init__(self, ep, shape):
+    def __init__(self, ep, shape, overlap):
         from mori.cco import Communicator
         from mori.ops.dispatch_combine_v2 import (
             EpLowLatencyConfig, EpLowLatencyOp, ep_plans,
         )
 
+        self.overlap = overlap
+        self.rank_sync = False
+        options = {}
+        if overlap:
+            options["async_ll"] = True
+            send = getattr(EpLowLatencyOp, "low_latency_dispatch_send", None)
+            if send is None:
+                raise RuntimeError(
+                    "HCU_VLLM_HY4_MORI_LL_OVERLAP requires MORI with split EP-LL"
+                )
+            # Older split wheels only implement per-expert completion.
+            self.rank_sync = "direct_combine" in signature(send).parameters
         self.shape = shape
         self.pending = None
         hidden, capacity, local_experts, topk = shape
@@ -39,6 +53,7 @@ class _MoriSession:
         cfg = EpLowLatencyConfig(
             hidden_dim=hidden, max_num_inp_token_per_rank=capacity,
             num_experts_per_rank=local_experts, num_experts_per_token=topk,
+            **options,
         )
         uid = ep.broadcast_object(
             Communicator.get_unique_id() if rank == 0 else None, src=0,
@@ -54,8 +69,9 @@ class _MoriSession:
         if rank == 0:
             logger.info(
                 "HY4 Decode initialized MORI EP-LL INT8 dispatch -> masked "
-                "DeepGEMM W4A8 -> BF16 weighted combine (EP=%d, capacity=%d)",
-                world, capacity,
+                "DeepGEMM W4A8 -> BF16 weighted combine "
+                "(EP=%d, capacity=%d, overlap=%s, rank_sync=%s)",
+                world, capacity, overlap, self.rank_sync,
             )
 
     def destroy(self):
@@ -64,7 +80,7 @@ class _MoriSession:
 
 
 class MoriLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
-    """MORI enqueues both legs on the current stream, without receive hooks."""
+    """Split EP-LL lets vLLM run shared experts before the Combine receiver."""
 
     def __init__(self, session):
         self.session = session
@@ -85,8 +101,15 @@ class MoriLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def output_is_reduced(self):
         return True
 
-    def prepare(self, a1, topk_weights, topk_ids, num_experts, expert_map,
-                apply_router_weight_on_input, quant_config, defer_input_quant=False):
+    def supports_async(self):
+        return self.session.overlap
+
+    def supports_dbo(self):
+        # A single arena and pending exchange are shared by all HY4 layers.
+        return False
+
+    def _dispatch(self, a1, topk_weights, topk_ids, num_experts, expert_map,
+                  apply_router_weight_on_input, quant_config, defer_input_quant=False):
         _check_quant(quant_config)
         if apply_router_weight_on_input or defer_input_quant:
             raise ValueError("MORI requires INT8 dispatch and weighting at combine")
@@ -100,16 +123,39 @@ class MoriLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         ids = topk_ids.to(dtype=torch.int64).contiguous()
         weights = topk_weights.contiguous()
         op = self.session.op
-        (data, scales), counts, handle = op.low_latency_dispatch(
+        dispatch = op.low_latency_dispatch_send if self.supports_async() else op.low_latency_dispatch
+        # Request rows on every rank, even empty ones. MORI can then signal
+        # once per rank while masked DeepGEMM still returns ordinary BF16.
+        options = {"direct_combine": True} if self.session.rank_sync else {}
+        (data, scales), counts, handle = dispatch(
             a1.contiguous(), ids, weights, op.max_tokens, num_experts,
-            quant_type=1, quant_group_size=0, fp8_round_scale=False,
+            quant_type=1, quant_group_size=0, fp8_round_scale=False, **options,
         )
         self.session.pending = (self, ids, weights, handle)
         # [local experts, EP * capacity, H], one FP32 scale per row.
         # Masked DeepGEMM consumes the device counts without a host sync.
         return data, scales, mk.ExpertTokensMetadata(counts, None), None, None
 
-    def finalize(self, output, fused_expert_output, topk_weights, topk_ids,
+    def prepare_async(self, *args, **kwargs):
+        if not self.supports_async():
+            raise RuntimeError("MORI overlap is disabled")
+        result = self._dispatch(*args, **kwargs)
+        pending = self.session.pending
+
+        def receive():
+            if self.session.pending is not pending:
+                raise RuntimeError("Stale MORI dispatch receiver")
+            self.session.op.low_latency_dispatch_recv()
+            return result
+
+        return receive
+
+    def prepare(self, *args, **kwargs):
+        if self.supports_async():
+            return self.prepare_async(*args, **kwargs)()
+        return self._dispatch(*args, **kwargs)
+
+    def _combine(self, output, fused_expert_output, topk_weights, topk_ids,
                  apply_router_weight_on_input, weight_and_reduce_impl):
         pending = self.session.pending
         if pending is None or pending[0] is not self:
@@ -119,9 +165,30 @@ class MoriLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         ):
             raise ValueError("MORI combine must own router weighting and reduction")
         _, ids, weights, handle = pending
-        self.session.op.low_latency_combine(
-            fused_expert_output, ids, weights, handle, out=output,
-        )
+        op = self.session.op
+        combine = op.low_latency_combine_send if self.supports_async() else op.low_latency_combine
+        combine(fused_expert_output, ids, weights, handle, out=output)
+
+    def finalize_async(self, *args, **kwargs):
+        if not self.supports_async():
+            raise RuntimeError("MORI overlap is disabled")
+        self._combine(*args, **kwargs)
+        pending = self.session.pending
+
+        # vLLM calls this receiver after _maybe_apply_shared_experts. Keep
+        # the arena busy through recv, including on a rank with no tokens.
+        def receive():
+            if self.session.pending is not pending:
+                raise RuntimeError("Stale MORI combine receiver")
+            self.session.op.low_latency_combine_recv()
+            self.session.pending = None
+
+        return receive
+
+    def finalize(self, *args, **kwargs):
+        if self.supports_async():
+            return self.finalize_async(*args, **kwargs)()
+        self._combine(*args, **kwargs)
         self.session.pending = None
 
 
@@ -149,14 +216,17 @@ def make_mori_ll_prepare(moe, descriptor, routing_tables, config):
                 moe.hidden_dim) != (256, 16, 8, 6144)):
         raise ValueError("MORI requires contiguous HY4 experts and top-8 output weighting")
 
+    overlap = _flag("HCU_VLLM_HY4_MORI_LL_OVERLAP", default=False)
     ep = get_ep_group()
     if (ep.world_size, ep.rank_in_group) != (parallel.ep_size, parallel.ep_rank):
         raise RuntimeError("MORI EP group disagrees with the loaded expert partition")
     manager = get_ep_all2all_manager(ep)
     shape = (moe.hidden_dim, moe.max_num_tokens, moe.num_local_experts, moe.experts_per_token)
     session = manager.handle_cache.get_or_create(
-        {"hy4_mori_ll": True}, lambda **_: _MoriSession(ep, shape),
+        {"hy4_mori_ll": True}, lambda **_: _MoriSession(ep, shape, overlap),
     )
+    if session.overlap != overlap:
+        raise ValueError("MORI EP-LL layers must share the same overlap setting")
     if session.shape != shape:
         raise ValueError("MORI EP-LL layers must share the same shape and token capacity")
     # The manager cache holds weak references. Retain the communicator until

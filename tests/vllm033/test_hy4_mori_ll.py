@@ -16,6 +16,12 @@ from hcu_vllm_das.moe import hy4_mori_ll as ll
 
 
 FLAG = "HCU_VLLM_HY4_MORI_LL"
+OVERLAP = "HCU_VLLM_HY4_MORI_LL_OVERLAP"
+
+
+@pytest.fixture(autouse=True)
+def clean_overlap(monkeypatch):
+    monkeypatch.delenv(OVERLAP, raising=False)
 
 
 @pytest.fixture
@@ -90,7 +96,10 @@ def test_reject_noncontiguous_expert_map(spec):
         ll.make_mori_ll_prepare(spec.moe, spec.quant, (sentinel.mapping,), spec.config)
 
 
-def test_factory_reuses_session_and_releases_op_before_communicator(monkeypatch, spec):
+@pytest.mark.parametrize("mode", ["sync", "split", "rank", "unsupported"])
+def test_factory_reuses_session_and_releases_op_before_communicator(monkeypatch, spec, mode):
+    if mode != "sync":
+        monkeypatch.setenv(OVERLAP, "1")
     monkeypatch.setenv(FLAG, "1")
     manager = NS(handle_cache=Cache())
     group = NS(world_size=16, rank_in_group=0, broadcast_object=Mock(return_value=sentinel.uid))
@@ -114,14 +123,26 @@ def test_factory_reuses_session_and_releases_op_before_communicator(monkeypatch,
     plans = Mock()
     plans.EpLowLatencyDispatchPlan.describe.return_value = {"arenaBytes": 4096}
     api = NS(ep_plans=plans, EpLowLatencyConfig=Mock(return_value=sentinel.cfg),
-             EpLowLatencyOp=Mock(return_value=resource(op)))
+             EpLowLatencyOp=Mock(spec=[], return_value=resource(op)))
+    if mode == "rank":
+        api.EpLowLatencyOp.low_latency_dispatch_send = lambda *, direct_combine=False: None
+    elif mode == "split":
+        api.EpLowLatencyOp.low_latency_dispatch_send = lambda: None
     monkeypatch.setitem(sys.modules, "mori.cco", NS(Communicator=comm))
     monkeypatch.setitem(sys.modules, "mori.ops.dispatch_combine_v2", api)
 
     def make():
         return runtime.make_prepare(spec.moe, spec.quant, None, spec.config)
 
+    if mode == "unsupported":
+        with pytest.raises(RuntimeError, match="split EP-LL"):
+            make()
+        group.broadcast_object.assert_not_called()
+        return
     first, second = make(), make()
+    assert first.supports_async() == (mode != "sync")
+    assert not first.supports_dbo()
+    assert first.session.rank_sync == (mode == "rank")
     assert isinstance(first, ll.MoriLLPrepareAndFinalize)
     assert first is not second
     assert first.session is second.session is manager._hy4_mori_session
@@ -131,8 +152,13 @@ def test_factory_reuses_session_and_releases_op_before_communicator(monkeypatch,
     group.broadcast_object.assert_called_once_with(sentinel.uid, src=0)
     api.EpLowLatencyConfig.assert_called_once_with(
         hidden_dim=6144, max_num_inp_token_per_rank=72,
-        num_experts_per_rank=16, num_experts_per_token=8)
+        num_experts_per_rank=16, num_experts_per_token=8,
+        **({"async_ll": True} if mode != "sync" else {}))
     api.EpLowLatencyOp.assert_called_once_with(sentinel.cfg, sentinel.comm)
+    monkeypatch.setenv(OVERLAP, "1" if mode == "sync" else "0")
+    with pytest.raises(ValueError, match="overlap setting"):
+        make()
+    monkeypatch.setenv(OVERLAP, "0" if mode == "sync" else "1")
     spec.moe.max_num_tokens = 64
     with pytest.raises(ValueError, match="capacity"):
         make()
@@ -153,7 +179,8 @@ def session():
     op.low_latency_combine.side_effect = check_combine_output
     op.low_latency_dispatch.return_value = (
         (sentinel.data, sentinel.scales), sentinel.counts, sentinel.handle)
-    return NS(op=op, pending=None)
+    op.low_latency_dispatch_send.return_value = op.low_latency_dispatch.return_value
+    return NS(op=op, pending=None, overlap=False, rank_sync=False)
 
 
 @pytest.mark.parametrize("rows,dtype", [(0, torch.int32), (48, torch.int32), (54, torch.int64)])
@@ -221,3 +248,86 @@ def test_no_interleaved_dispatch_or_unmatched_combine(session, spec):
     b.finalize(*finish)
     assert session.op.low_latency_dispatch.call_count == 2
     assert session.op.low_latency_combine.call_count == 2
+
+
+@pytest.mark.parametrize("rank_sync", [False, True])
+@pytest.mark.parametrize("rows", [0, 48, 54])
+def test_vllm_shared_experts_between_combine_send_and_recv(session, spec, rows, rank_sync):
+    # Exercise vLLM's actual receiver ordering, with no device or process group.
+    session.overlap, session.rank_sync = True, rank_sync
+    layer = ll.MoriLLPrepareAndFinalize(session)
+    cls = ll.mk.FusedMoEKernelModularImpl
+    kernel = cls.__new__(cls)
+    kernel.prepare_finalize = layer
+    kernel.fused_experts = NS(quant_config=spec.quant, expects_unquantized_inputs=False,
+                              finalize_weight_and_reduce_impl=ll.TopKWeightAndReduceDelegate)
+    x = torch.zeros((6144, rows), dtype=torch.bfloat16).T
+    ids = torch.arange(rows * 8, dtype=torch.int32).reshape(8, rows).T % 256
+    weights = torch.ones(8, rows).T
+    output = x.new_empty(x.shape)
+    op = session.op
+    order = []
+    result = op.low_latency_dispatch_send.return_value
+
+    def dispatch(*args, **kwargs):
+        order.append("dispatch_send")
+        return result
+
+    def shared(hidden, mode):
+        assert hidden is x and mode == ll.mk.SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
+        assert session.pending is not None
+        order.append("shared")
+
+    op.low_latency_dispatch_send.side_effect = dispatch
+    op.low_latency_dispatch_recv.side_effect = lambda: order.append("dispatch_recv")
+    op.low_latency_combine_send.side_effect = lambda *a, **kw: order.append("combine_send")
+    op.low_latency_combine_recv.side_effect = lambda: order.append("combine_recv")
+    data, scales, meta, rid, rw = kernel._prepare(x, weights, ids, 256, None, False)
+    assert data is sentinel.data and scales is sentinel.scales
+    assert meta.expert_num_tokens is sentinel.counts and rid is ids and rw is weights
+    assert order == ["dispatch_send", "dispatch_recv"]
+    order.append("routed")
+    assert kernel._finalize(output, sentinel.down, x, weights, ids, False, shared, x) is output
+    assert order == ["dispatch_send", "dispatch_recv", "routed", "combine_send",
+                     "shared", "combine_recv"]
+    assert session.pending is None
+    a, idx, wt, capacity, experts = op.low_latency_dispatch_send.call_args.args
+    assert (capacity, experts) == (72, 256)
+    assert a.is_contiguous() and idx.is_contiguous() and wt.is_contiguous()
+    assert idx.dtype == torch.int64 and torch.equal(idx, ids)
+    options = dict(quant_type=1, quant_group_size=0, fp8_round_scale=False)
+    if rank_sync:
+        options["direct_combine"] = True
+    assert op.low_latency_dispatch_send.call_args.kwargs == options
+    op.low_latency_combine_send.assert_called_once_with(
+        sentinel.down, idx, wt, sentinel.handle, out=output)
+    op.low_latency_dispatch.assert_not_called()
+    op.low_latency_combine.assert_not_called()
+
+
+def test_split_session_remains_busy_until_matching_recv(session, spec):
+    session.overlap = True
+    a, b = (ll.MoriLLPrepareAndFinalize(session) for _ in range(2))
+    x = torch.zeros(1, 6144, dtype=torch.bfloat16)
+    args = (x, torch.ones(1, 8), torch.arange(8)[None], 256, None, False, spec.quant)
+    finish = (x, sentinel.down, None, None, False, ll.TopKWeightAndReduceDelegate())
+    dispatch_recv = a.prepare_async(*args)
+    dispatch_recv()
+    with pytest.raises(RuntimeError, match="no matching"):
+        b.finalize_async(*finish)
+    combine_recv = a.finalize_async(*finish)
+    with pytest.raises(RuntimeError, match="interleave"):
+        b.prepare_async(*args)
+    session.op.low_latency_combine_recv.side_effect = [RuntimeError("wrong stream"), None]
+    with pytest.raises(RuntimeError, match="wrong stream"):
+        combine_recv()
+    assert session.pending is not None
+    combine_recv()
+    assert session.pending is None
+    session.op.low_latency_combine_recv.side_effect = None
+    b.prepare_async(*args)()
+    for stale in (dispatch_recv, combine_recv):
+        with pytest.raises(RuntimeError, match="Stale"):
+            stale()
+    b.finalize_async(*finish)()
+    assert session.pending is None
